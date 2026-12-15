@@ -84,10 +84,10 @@ W wersji ≥ 42 piny GPIO 0 i GPIO 5 zostały zamienione — ACS_DOWN przeniesio
 | GPIO 5 | UP_RELAY | HIGH (1) | Przekaźnik kierunku „góra" (otwieranie) |
 | GPIO 1 | DOWN_RELAY | HIGH (1) | Przekaźnik kierunku „dół" (zamykanie) |
 
-- `HIGH` = przekaźnik włączony (motor pracuje)
-- `LOW` = przekaźnik wyłączony (motor zatrzymany)
+- `HIGH` = przekaźnik SSR (`G3MB-202PL`) włączony (motor pracuje)
+- `LOW` = przekaźnik SSR wyłączony (motor zatrzymany)
 - Stan początkowy: oba `LOW`
-- **Nigdy** nie włączać obu jednocześnie — dead-time 10 ms przy przełączaniu
+- **Nigdy** nie włączać obu jednocześnie — sprzętowy interlock 20 ms (> 11 ms czasu wyłączania triaka przy 50 Hz) + nieblokująca pauza 500 ms przy zmianie kierunku w locie
 
 ### Wejścia — Przyciski
 
@@ -171,6 +171,9 @@ Stałe konfiguracyjne definiowane jako `#define` na początku pliku:
 | 4 | 0x0004 | **Zapis** | Adres Modbus | 50–80 | Nowy adres → EEPROM + restart |
 | 5 | 0x0005 | **Odczyt** | UP_TIME | jedn. 100ms | Czas otwarcia (np. 300 = 30s) |
 | 6 | 0x0006 | **Odczyt** | DOWN_TIME | jedn. 100ms | Czas zamknięcia |
+| 7 | 0x0007 | **Odczyt** | ACS_UP_PP | 0–4095 | Peak-to-peak ADC czujnika ACS712 UP |
+| 8 | 0x0008 | **Odczyt** | ACS_DOWN_PP | 0–4095 | Peak-to-peak ADC czujnika ACS712 DOWN |
+| 9 | 0x0009 | **Odczyt** | ACS_STATUS | maska bitowa | bit0=zainstalowany, bit1=prąd płynie, bit2=grace, bit3=krańcówka |
 
 ---
 
@@ -188,10 +191,11 @@ Komendę wysyła się zapisując wartość do rejestru HR 0 (adres 0x0000) funkc
 | **6** | CALIBRATE | Rozpocznij procedurę kalibracji (wymaga ACS712). |
 
 **Zachowanie rejestru komend:**
-- Rejestr jest **automatycznie zerowany** (→ 0 / STOP) po przetworzeniu komendy
-- Dzięki temu tę samą komendę można wysłać ponownie bez konieczności wpisywania pośredniej wartości
-- Komendy OPEN/CLOSE/CALIBRATE są ignorowane podczas trwającej kalibracji (poza STOP)
-- Jeśli motor już pracuje, nowa komenda OPEN/CLOSE najpierw go zatrzymuje, a potem uruchamia w nowym kierunku
+- Rejestr jest **automatycznie czyszczony do `0xFFFF` (`CMD_NONE`)** po przetworzeniu komendy
+- Dzięki temu każdą komendę — w tym **STOP (0)** — można wysłać ponownie bez konieczności wpisywania pośredniej wartości
+- Komendy OPEN/CLOSE są ignorowane podczas trwającej kalibracji (STOP ją przerywa, a CALIBRATE przerywa i rozpoczyna od nowa)
+- Jeśli motor już pracuje, nowa komenda OPEN/CLOSE najpierw go zatrzymuje, a przy zmianie kierunku odczekuje nieblokująco 500 ms przed uruchomieniem w nowym kierunku
+- Komendy ruchu (OPEN/CLOSE/CALIBRATE) są ignorowane, gdy użytkownik trzyma fizyczny przycisk (STOP zatrzymuje również tryb ręczny do czasu puszczenia przycisku)
 
 #### Komenda STOP (wartość 0)
 
@@ -239,13 +243,13 @@ Komendę wysyła się zapisując wartość do rejestru HR 0 (adres 0x0000) funkc
   - `0` = w pełni otwarta
   - `100` = w pełni zamknięta
   - `50` = w połowie
-- **Wyzwalacz**: zmiana wartości rejestru rozpoczyna ruch
+- **Wyzwalacz**: zapis wartości 0–100 rozpoczyna ruch (lub zatrzymuje silnik, jeśli roleta aktualnie mija zadaną pozycję); po przetworzeniu rejestr jest **automatycznie czyszczony do `0xFFFF` (`TARGET_POS_NONE`)**, więc każdą pozycję (w tym `0%` i powtórzenie tej samej wartości) można wysłać ponownie bez wpisywania wartości pośredniej
 - Kierunek dobierany automatycznie:
   - target < aktualna pozycja → motor UP
   - target > aktualna pozycja → motor DOWN
-- Czas jazdy obliczany proporcjonalnie do różnicy pozycji
+- Czas jazdy obliczany proporcjonalnie do różnicy pozycji (wewnętrzna rozdzielczość 0.1%)
+- Zakończenie na `0%` ustawia stan `OPEN` (2), na `100%` ustawia stan `CLOSED` (4), dla pozycji pośrednich `STOP` (0)
 - Wartości > 100 są ignorowane
-- Aby wysłać tę samą pozycję ponownie, master musi najpierw wpisać inną wartość
 
 ### HR 3 — Pozycja aktualna (odczyt)
 
@@ -303,21 +307,21 @@ Komendę wysyła się zapisując wartość do rejestru HR 0 (adres 0x0000) funkc
 
 ### Hold-to-run (tryb manualny)
 
-- Motor pracuje tak długo, jak przycisk jest trzymany
+- Motor pracuje tak długo, jak przycisk jest trzymany (z krótkim oknem 80 ms na wykrycie jednoczesnego wciśnięcia obu przycisków)
 - Po zwolnieniu przycisku motor natychmiast się zatrzymuje
 - Safety timeout: ograniczony do UP_TIME / DOWN_TIME (zależnie od kierunku)
-- Po przekroczeniu safety timeout → automatyczny stop
+- Po przekroczeniu safety timeout lub wykryciu krańcówki (ACS) → automatyczny stop i blokada `waitFlag` aż do puszczenia przycisku (silnik nie uruchomi się ponownie samoczynnie)
 
 ### Oba przyciski jednocześnie
 
-- Wyzwala pełny przejazd (auto-move) w **ostatnim kierunku** ruchu
+- Wyzwala pełny przejazd (auto-move) w **ostatnim kierunku** ruchu (okno 80 ms zapobiega nadpisaniu ostatniego kierunku, gdy jeden przycisk dotknie styków ułamek sekundy wcześniej)
 - Jeśli motor stał i nie było wcześniejszego ruchu → kierunek UP (domyślny)
 - Flaga `waitFlag` blokuje powtórzenie do momentu zwolnienia obu przycisków
 
 ### Priorytet
 
 - Przyciski mają **wyższy priorytet** niż komendy Modbus
-- W pętli głównej przyciski są przetwarzane PO Modbus — mogą nadpisać jego akcje
+- W pętli głównej przyciski są przetwarzane PRZED Modbus, a aktywne przytrzymanie przycisku blokuje komendy ruchu Modbus (OPEN/CLOSE/CALIBRATE/HR 2)
 - Podczas kalibracji dowolny przycisk natychmiast ją przerywa
 
 ---
@@ -357,12 +361,15 @@ Gdy ACS712 wykryje krańcówkę (prąd = 0), pozycja jest korygowana definitywni
 
 To koryguje ewentualne błędy kumulowane z estymacji czasowej.
 
-### Pozycjonowanie (HR 2)
+### Pozycjonowanie (HR 2) z kompensacją domykania lameli (`SLAT_CLOSE_PERCENT`)
 
-Przy pozycjonowaniu do zadanej pozycji:
-1. Wyznaczana jest różnica: `diff = |target - current|`
-2. Czas ruchu: `moveTime = diff × totalTime / 100`
-3. Po upłynięciu czasu pozycja jest ustawiana na dokładną wartość docelową
+Roleta zewnętrzna po dotarciu dolnej listwy do parapetu potrzebuje jeszcze dodatkowego czasu na pełne domknięcie (ściśnięcie) lameli. Stała `SLAT_CLOSE_PERCENT` (domyślnie **20%**, np. ~3.6 s przy czasie zamykania 18.2 s) rezerwuje ten procent pełnego skoku silnika na strefę domykania/uchylania lameli:
+
+- `0%` → krańcówka górna (skok `0`)
+- `1%–99%` → liniowa wysokość okna w zakresie `0 .. (100% - SLAT_CLOSE_PERCENT)` pełnego skoku
+- `100%` → krańcówka dolna z całkowicie domkniętymi lamelami (skok `100%`)
+
+Dzięki temu np. zadanie pozycji `50%` zatrzymuje dolną listwę w tej samej połowie okna niezależnie od tego, czy roleta jechała z góry (`40%` czasu zamykania), czy z całkowitego zamknięcia (`20%` na rozciągnięcie lameli + `40%` na podniesienie do połowy = `60%` czasu otwierania). Wartość `SLAT_CLOSE_PERCENT = 0` wyłącza kompensację.
 
 ---
 
@@ -376,7 +383,7 @@ Roleta posiada mechaniczne wyłączniki krańcowe. Gdy roleta osiągnie pozycję
 
 1. W każdej iteracji pętli odczytywana jest wartość ADC z odpowiedniego kanału (UP lub DOWN, zależnie od kierunku ruchu)
 2. Śledzone są wartości `acsMax` i `acsMin` w oknie pomiarowym
-3. Co 200 ms (≈4 cykle 50 Hz) obliczany jest peak-to-peak: `pp = acsMax - acsMin`
+3. Co 200 ms (10 pełnych okresów sieci 50 Hz, min. 10 próbek ADC) obliczany jest peak-to-peak: `pp = acsMax - acsMin`
 4. Jeśli `pp < ACS_THRESHOLD` → prąd nie płynie → krańcówka osiągnięta
 
 ### Parametry
@@ -384,7 +391,7 @@ Roleta posiada mechaniczne wyłączniki krańcowe. Gdy roleta osiągnie pozycję
 | Parametr | Wartość | Opis |
 |----------|---------|------|
 | `ACS_THRESHOLD` | 60 | Min. wartość peak-to-peak ADC (12-bit, 0–4095) |
-| `ACS_WINDOW_MS` | 200 ms | Okno pomiarowe (~4 cykle 50 Hz) |
+| `ACS_WINDOW_MS` | 200 ms | Okno pomiarowe (10 okresów 50 Hz) |
 | `ACS_STARTUP_DELAY_MS` | 1000 ms | Okres karencji po starcie motoru |
 
 ### Startup grace period
@@ -453,7 +460,7 @@ Przykład: pp = 5, 8, 12
 → pp_max (krańcówka) = 12
 ```
 
-> **Uwaga**: Jeśli roleta ma domyślny `ACS_THRESHOLD` ustawiony zbyt wysoko i nie wykrywa krańcówki (motor jedzie aż do safety timeout), tymczasowo ustaw `ACS_THRESHOLD = 1000` i powtórz pomiary — firmware nie będzie reagował na ACS, ale logi będą pokazywać rzeczywiste wartości pp.
+> **Uwaga**: Jeśli roleta ma domyślny `ACS_THRESHOLD` ustawiony zbyt wysoko (zatrzymuje się od razu po 1 s), tymczasowo ustaw `ACS_THRESHOLD = 0` i powtórz pomiary — warunek `pp >= 0` będzie zawsze prawdziwy, więc firmware nie będzie zatrzymywał silnika przez ACS, a logi będą pokazywać rzeczywiste wartości `pp`.
 
 #### Krok 3 — Wyznaczenie progu
 
@@ -558,6 +565,7 @@ Zakończenie:
 
 - **Nieblokująca** — pauzy realizowane jako timery w pętli głównej (bez `delay()`)
 - **Safety timeout** — 90 sekund na każdą fazę ruchu; po przekroczeniu → abort
+- **Walidacja pomiaru** — każda faza pomiarowa wymaga zaobserwowania realnego przepływu prądu oraz czasu ≥ 1.5 s; zmierzone czasy są zatwierdzane atomowo (i korygowane o 1 okno detekcji ACS = 200 ms) dopiero po pomyślnym zakończeniu całej procedury (przerwanie nie psuje wcześniejszych ustawień)
 - **Przerwanie** — dowolny przycisk fizyczny LUB komenda STOP z Modbus
 - **Wynik** — zmierzone czasy zapisywane do EEPROM, czytelne w HR 5 i HR 6
 
@@ -700,16 +708,19 @@ Gdy `true`, komunikaty debug są wysyłane na **Serial** (UART0 / USB) z prędko
 Pętla `loop()` wykonuje następujące kroki w każdej iteracji:
 
 ```
+ 0. Reset Task Watchdoga (esp_task_wdt_reset())
  1. Obsługa komunikacji Modbus (slave->task())
- 2. Aktualizacja ACS712 — odczyt ADC, peak-to-peak (tylko gdy motor aktywny)
- 3. Aktualizacja maszyny stanów kalibracji
- 4. Przetwarzanie komend Modbus (HR 0, HR 2, HR 4)
+ 2. Wykonanie opóźnionego startu po pauzie zmiany kierunku (updatePendingStart())
+ 3. Aktualizacja ACS712 — odczyt ADC, peak-to-peak (tylko gdy motor faktycznie pracuje)
+ 4. Aktualizacja maszyny stanów kalibracji
  5. Obsługa przycisków fizycznych (wyższy priorytet)
- 6. Sprawdzenie timeout auto-move (pełny przejazd / pozycjonowanie)
- 7. Sprawdzenie timeout ręcznego sterowania (safety)
- 8. Sprawdzenie detekcji krańcówek ACS712
- 9. Aktualizacja rejestrów Modbus wyjściowych (HR 1, 3, 4, 5, 6)
-10. Debug: drukowanie zmian stanu/pozycji
+ 6. Przetwarzanie komend Modbus (HR 0, HR 2, HR 4 — respektuje trzymany przycisk)
+ 7. Sprawdzenie timeout auto-move (pełny przejazd / pozycjonowanie)
+ 8. Sprawdzenie timeout ręcznego sterowania (safety + blokada waitFlag)
+ 9. Sprawdzenie detekcji krańcówek ACS712 (+ blokada waitFlag dla trybu manualnego)
+10. Aktualizacja rejestrów Modbus wyjściowych (HR 1, 3, 4, 5, 6)
+11. Debug: drukowanie zmian stanu/pozycji
+12. Okresowy vTaskDelay(1) co 50 ms (obsługa IDLE0 WDT na jednordzeniowym ESP32-C3)
 ```
 
 ---
@@ -721,11 +732,14 @@ Pętla `loop()` wykonuje następujące kroki w każdej iteracji:
 | `DEFAULT_UP_TIME` | 30 000 ms | Domyślny czas otwarcia (kalibrowalny) |
 | `DEFAULT_DOWN_TIME` | 30 000 ms | Domyślny czas zamknięcia (kalibrowalny) |
 | `DEBOUNCE_MS` | 25 ms | Filtrowanie drgań przycisków |
-| `RELAY_SWITCH_DELAY_MS` | 10 ms | Dead-time przy przełączaniu kierunku |
-| `ACS_WINDOW_MS` | 200 ms | Okno pomiaru prądu peak-to-peak |
+| `BOTH_BTN_WINDOW_MS` | 80 ms | Okno wykrywania jednoczesnego wciśnięcia obu przycisków |
+| `RELAY_SWITCH_DELAY_MS` | 20 ms | Sprzętowy interlock SSR (> 11 ms wyłączania triaka @ 50 Hz) |
+| `DIR_CHANGE_PAUSE_MS` | 500 ms | Nieblokująca pauza przed zmianą kierunku pracy silnika |
+| `ACS_WINDOW_MS` | 200 ms | Okno pomiaru prądu peak-to-peak (10 okresów 50 Hz) |
 | `ACS_STARTUP_DELAY_MS` | 1 000 ms | Karencja ACS po starcie motoru |
 | `CAL_PAUSE_MS` | 500 ms | Pauza między fazami kalibracji |
 | `CAL_SAFETY_TIMEOUT_MS` | 90 000 ms | Max czas na fazę ruchu kalibracji |
+| `WDT_TIMEOUT_S` | 5 s | Timeout Task Watchdog Timer |
 
 ---
 
@@ -733,8 +747,9 @@ Pętla `loop()` wykonuje następujące kroki w każdej iteracji:
 
 | Zabezpieczenie | Opis |
 |----------------|------|
-| Dead-time przekaźników | 10 ms między wyłączeniem a włączeniem — zapobiega zwarciu |
-| Safety timeout (manual) | Ręczne sterowanie ograniczone do UP/DOWN_TIME |
+| Interlock SSR + pauza rewersu | 20 ms sprzętowy interlock + 500 ms nieblokująca pauza przy zmianie kierunku — chroni SSR i silnik AC |
+| Watchdog (TWDT) | Task Watchdog 5 s + okresowy yield dla `IDLE0` na jednordzeniowym ESP32-C3 |
+| Safety timeout (manual) | Ręczne sterowanie ograniczone do UP/DOWN_TIME z blokadą `waitFlag` do puszczenia przycisku |
 | Safety timeout (kalibracja) | 90 s na fazę, po czym abort |
 | Detekcja krańcówek ACS712 | Zatrzymanie motoru gdy prąd = 0 |
 | Startup grace ACS | 1 s ignorowania odczytów po starcie motoru |

@@ -60,7 +60,7 @@
 // DEBUG CONFIGURATION
 // When true, debug messages are printed to Serial (USB CDC).
 // ============================================================
-#define DEBUG_ENABLED    true
+#define DEBUG_ENABLED    false
 #define HARDWARE_VERSION 42
 
 #if DEBUG_ENABLED
